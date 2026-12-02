@@ -1,0 +1,929 @@
+--[[
+	MOVIMIENTO TELA  |  Roblox Luau (Client-Side)
+	Compatible con ejecutores m贸viles/PC (Delta, etc.)
+
+	- Bot贸n flotante "馃挩" arrastrable (touch + mouse) que abre/cierra el men煤
+	- Pesta帽as: men煤 | tela | salto | salto v2 | juego | fix
+	- Opciones:
+	    路 movimiento tela              (siempre)
+	    路 movimiento tela solo salto   (solo en el aire, gira al instante)
+	    路 movimiento tela solo salto v2 (solo en el aire, NO gira al instante)
+	    路 movimiento tela (velocidad de juego): usa el WalkSpeed que ponga el juego
+	- Pesta帽a fix: "solucionar el wall apoyando" (vale para todos los modos)
+	- Prioridad: velocidad de juego > solo salto / v2 > tela. El de mayor prioridad
+	  suspende a los dem谩s (vuelven a su estado previo al apagarlo)
+	- Cada modo tiene su configuraci贸n (velocidad, giro, freno, etc.)
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+if not player then return end
+
+----------------------------------------------------------------
+-- CONFIGURACI脫N DE LA INTERFAZ
+----------------------------------------------------------------
+local DRAG_THRESHOLD = 8      -- p铆xeles para considerar "arrastre" en vez de "toque"
+local FAB_SIZE = 52
+local ROW_H, ROW_GAP = 40, 5
+local PAGE_TOP = 70
+local MENU_W = 350
+local MENU_H = PAGE_TOP + 4 * ROW_H + 3 * ROW_GAP + 12   -- 4 filas en la p谩gina principal
+local SPEED_MIN, SPEED_MAX, SPEED_STEP = 8, 60, 2
+
+local COLOR_ON = Color3.fromRGB(60, 235, 110)
+local COLOR_OFF = Color3.fromRGB(255, 75, 75)
+local BG_ON = Color3.fromRGB(18, 52, 30)
+local BG_OFF = Color3.fromRGB(58, 20, 20)
+local ROW_BG = Color3.fromRGB(28, 28, 28)
+
+----------------------------------------------------------------
+-- LIMPIEZA DE EJECUCIONES ANTERIORES
+----------------------------------------------------------------
+local env = (getgenv and getgenv()) or _G
+if env.__MovTelaCleanup then
+	pcall(env.__MovTelaCleanup)
+end
+
+----------------------------------------------------------------
+-- ESTADO Y CONFIGURACI脫N DE CADA MODO
+----------------------------------------------------------------
+-- Lo que el usuario eligi贸 en el men煤
+local state = {
+	tela = false,
+	salto = false,
+	salto2 = false,
+	juego = false,
+	fixWall = false,   -- fix: solucionar el wall apoyando
+}
+
+-- Ajustes de cada modo (se editan en las pesta帽as)
+local config = {
+	tela = { speed = 16, rotate = true, brake = true },
+	salto = { speed = 16, rotate = true, brake = true },
+	-- v2: nunca gira al instante (rotate = false fijo), solo cambia la trayectoria
+	salto2 = { speed = 16, rotate = false, brake = true, onlyFall = false },
+	-- juego: la velocidad no se configura, se lee del WalkSpeed que ponga el juego
+	juego = { rotate = true, brake = true },
+	-- fix del wall: distancia de detecci贸n (studs) y correcci贸n de la ca铆da
+	fix = { wallDistance = 2, fallCorrection = true },
+}
+
+local connections = {}
+local function track(conn)
+	connections[#connections + 1] = conn
+	return conn
+end
+
+----------------------------------------------------------------
+-- SCREEN GUI
+----------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "MovTelaGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+pcall(function()
+	if syn and syn.protect_gui then
+		syn.protect_gui(gui)
+	end
+end)
+
+do
+	local ok = pcall(function() gui.Parent = gethui() end)
+	if not (ok and gui.Parent) then
+		ok = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+	end
+	if not (ok and gui.Parent) then
+		gui.Parent = player:WaitForChild("PlayerGui")
+	end
+end
+
+local function cleanup()
+	state.tela = false
+	state.salto = false
+	state.salto2 = false
+	state.juego = false
+	state.fixWall = false
+	for _, c in ipairs(connections) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(connections)
+	if gui then
+		pcall(function() gui:Destroy() end)
+	end
+	env.__MovTelaCleanup = nil
+end
+env.__MovTelaCleanup = cleanup
+
+----------------------------------------------------------------
+-- HELPERS DE UI
+----------------------------------------------------------------
+local function new(class, props, parent)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do
+		inst[k] = v
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function getScreen()
+	local s = gui.AbsoluteSize
+	if s.X > 0 and s.Y > 0 then
+		return s
+	end
+	local cam = workspace.CurrentCamera
+	return cam and cam.ViewportSize or Vector2.new(800, 400)
+end
+
+-- Coloca un objeto con posici贸n en offset, limitado a la pantalla
+local function place(obj, x, y)
+	local s = getScreen()
+	local sz = obj.AbsoluteSize
+	if sz.X == 0 or sz.Y == 0 then
+		sz = Vector2.new(obj.Size.X.Offset, obj.Size.Y.Offset)
+	end
+	obj.Position = UDim2.fromOffset(
+		math.clamp(x, 0, math.max(0, s.X - sz.X)),
+		math.clamp(y, 0, math.max(0, s.Y - sz.Y))
+	)
+end
+
+local function pointerPos(input)
+	if input.UserInputType == Enum.UserInputType.Touch then
+		return Vector2.new(input.Position.X, input.Position.Y)
+	end
+	return UserInputService:GetMouseLocation()
+end
+
+-- Arrastre robusto (touch + mouse). Si no hubo movimiento -> onTap()
+local function makeDraggable(handle, target, onTap)
+	local activeInput = nil
+	local startPointer = Vector2.zero
+	local startPos = Vector2.zero
+	local moved = false
+
+	track(handle.InputBegan:Connect(function(input)
+		if activeInput then return end
+		local t = input.UserInputType
+		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+			activeInput = input
+			moved = false
+			startPointer = pointerPos(input)
+			startPos = Vector2.new(target.Position.X.Offset, target.Position.Y.Offset)
+		end
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then return end
+		local isSameTouch = (input == activeInput)
+		local isMouseMove = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement
+		if not (isSameTouch or isMouseMove) then return end
+
+		local delta = pointerPos(input) - startPointer
+		if not moved and delta.Magnitude < DRAG_THRESHOLD then return end
+		moved = true
+		place(target, startPos.X + delta.X, startPos.Y + delta.Y)
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input)
+		if not activeInput then return end
+		local isSameTouch = (input == activeInput)
+		local isMouseUp = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseButton1
+		if not (isSameTouch or isMouseUp) then return end
+
+		local wasTap = not moved
+		activeInput = nil
+		moved = false
+		if wasTap and onTap then
+			onTap()
+		end
+	end))
+end
+
+----------------------------------------------------------------
+-- BOT脫N FLOTANTE 馃挩
+----------------------------------------------------------------
+local cam0 = workspace.CurrentCamera
+local vp = cam0 and cam0.ViewportSize or Vector2.new(800, 400)
+
+local fab = new("TextButton", {
+	Name = "Fab",
+	Size = UDim2.fromOffset(FAB_SIZE, FAB_SIZE),
+	Position = UDim2.fromOffset(20, math.floor(vp.Y * 0.35)),
+	BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+	AutoButtonColor = false,
+	Active = true,
+	Text = "馃挩",
+	TextSize = 26,
+	TextColor3 = Color3.fromRGB(255, 255, 255),
+	Font = Enum.Font.Gotham,
+	BorderSizePixel = 0,
+	ZIndex = 10,
+}, gui)
+new("UICorner", { CornerRadius = UDim.new(1, 0) }, fab)
+new("UIStroke", {
+	Color = Color3.fromRGB(75, 75, 75),
+	Thickness = 1.5,
+	Transparency = 0.15,
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+}, fab)
+
+----------------------------------------------------------------
+-- MEN脷 PRINCIPAL
+----------------------------------------------------------------
+local menu = new("Frame", {
+	Name = "Menu",
+	Size = UDim2.fromOffset(MENU_W, MENU_H),
+	Position = UDim2.fromOffset(
+		math.floor(vp.X / 2 - MENU_W / 2),
+		math.floor(vp.Y / 2 - MENU_H / 2)
+	),
+	BackgroundColor3 = Color3.fromRGB(12, 12, 12),
+	BackgroundTransparency = 0.04,
+	BorderSizePixel = 0,
+	Active = true,
+	Visible = false,
+	ZIndex = 5,
+}, gui)
+new("UICorner", { CornerRadius = UDim.new(0, 14) }, menu)
+new("UIStroke", {
+	Color = Color3.fromRGB(60, 60, 60),
+	Thickness = 1.5,
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+}, menu)
+
+local title = new("TextLabel", {
+	Name = "Title",
+	Size = UDim2.new(1, 0, 0, 34),
+	BackgroundTransparency = 1,
+	Active = true,
+	Text = "movimiento tela",
+	TextColor3 = Color3.fromRGB(255, 255, 255),
+	TextSize = 16,
+	Font = Enum.Font.GothamBold,
+	ZIndex = 6,
+}, menu)
+
+----------------------------------------------------------------
+-- COMPONENTES: FILA ON/OFF Y FILA CON +/-
+----------------------------------------------------------------
+-- Cada componente registra una funci贸n "render" para refrescar
+-- su aspecto cuando cambia cualquier estado (bloqueos, modos, ajustes).
+local refreshers = {}
+local liveUpdaters = {}   -- se refrescan solos mientras el men煤 est谩 abierto
+
+-- Velocidad (WalkSpeed) que el juego tiene puesta ahora mismo, como texto
+local function getGameSpeedText()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		return tostring(math.floor(hum.WalkSpeed * 10 + 0.5) / 10)
+	end
+	return "-"
+end
+
+local function refreshAll()
+	for _, fn in ipairs(refreshers) do
+		fn()
+	end
+end
+
+local function createRow(parent, y, className)
+	local row = new(className, {
+		Size = UDim2.new(1, 0, 0, ROW_H),
+		Position = UDim2.fromOffset(0, y),
+		BackgroundColor3 = ROW_BG,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, parent)
+	new("UICorner", { CornerRadius = UDim.new(0, 10) }, row)
+	new("UIStroke", {
+		Color = Color3.fromRGB(55, 55, 55),
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, row)
+	return row
+end
+
+local function createRowLabel(row, text, rightReserve)
+	return new("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -rightReserve, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = Color3.fromRGB(235, 235, 235),
+		TextSize = 13,
+		TextWrapped = true,
+		Font = Enum.Font.GothamMedium,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 7,
+	}, row)
+end
+
+-- Fila con indicador off (rojo) / on (verde)
+--  getOn():     驴se muestra como "on"?
+--  getLocked(): 驴est谩 bloqueada? (se ve atenuada y no responde al toque)
+--  onTap():     qu茅 cambiar al tocarla
+local function createToggle(parent, labelText, y, getOn, getLocked, onTap)
+	local row = createRow(parent, y, "TextButton")
+	row.AutoButtonColor = false
+	row.Text = ""
+
+	local label = createRowLabel(row, labelText, 76)
+
+	local status = new("TextLabel", {
+		Name = "Status",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Size = UDim2.fromOffset(46, 26),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		BackgroundColor3 = BG_OFF,
+		BorderSizePixel = 0,
+		Text = "off",
+		TextColor3 = COLOR_OFF,
+		TextSize = 14,
+		Font = Enum.Font.GothamBold,
+		ZIndex = 7,
+	}, row)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, status)
+
+	local function render()
+		local on = getOn()
+		local locked = getLocked ~= nil and getLocked() or false
+		status.Text = on and "on" or "off"
+		status.TextColor3 = on and COLOR_ON or COLOR_OFF
+		status.BackgroundColor3 = on and BG_ON or BG_OFF
+		label.TextTransparency = locked and 0.6 or 0
+		status.TextTransparency = locked and 0.5 or 0
+	end
+	refreshers[#refreshers + 1] = render
+	render()
+
+	track(row.Activated:Connect(function()
+		if getLocked and getLocked() then return end
+		onTap()
+		refreshAll()
+	end))
+end
+
+-- Fila con botones - y + para un valor num茅rico de una tabla
+local function createStepper(parent, labelText, y, cfg, key, minV, maxV, stepV)
+	local row = createRow(parent, y, "Frame")
+	createRowLabel(row, labelText, 124)
+
+	local function makeButton(text, rightOffset)
+		local b = new("TextButton", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Size = UDim2.fromOffset(30, 28),
+			Position = UDim2.new(1, -rightOffset, 0.5, 0),
+			BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+			AutoButtonColor = false,
+			Text = text,
+			TextColor3 = Color3.fromRGB(255, 255, 255),
+			TextSize = 18,
+			Font = Enum.Font.GothamBold,
+			BorderSizePixel = 0,
+			ZIndex = 7,
+		}, row)
+		new("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+		return b
+	end
+
+	local plus = makeButton("+", 8)
+	local valueLabel = new("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Size = UDim2.fromOffset(40, 28),
+		Position = UDim2.new(1, -40, 0.5, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		TextSize = 14,
+		Font = Enum.Font.GothamBold,
+		ZIndex = 7,
+	}, row)
+	local minus = makeButton("-", 82)
+
+	refreshers[#refreshers + 1] = function()
+		valueLabel.Text = tostring(cfg[key])
+	end
+	valueLabel.Text = tostring(cfg[key])
+
+	track(minus.Activated:Connect(function()
+		cfg[key] = math.floor(math.max(minV, cfg[key] - stepV) * 100 + 0.5) / 100
+		refreshAll()
+	end))
+	track(plus.Activated:Connect(function()
+		cfg[key] = math.floor(math.min(maxV, cfg[key] + stepV) * 100 + 0.5) / 100
+		refreshAll()
+	end))
+end
+
+-- Fila solo informativa (texto a la derecha que se actualiza solo)
+local function createInfoRow(parent, labelText, y, getText)
+	local row = createRow(parent, y, "Frame")
+	createRowLabel(row, labelText, 96)
+
+	local valueLabel = new("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Size = UDim2.fromOffset(64, 28),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		BackgroundTransparency = 1,
+		Text = "-",
+		TextColor3 = COLOR_ON,
+		TextSize = 16,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		ZIndex = 7,
+	}, row)
+
+	local function render()
+		valueLabel.Text = getText()
+	end
+	refreshers[#refreshers + 1] = render
+	liveUpdaters[#liveUpdaters + 1] = render
+	render()
+end
+
+----------------------------------------------------------------
+-- P脕GINAS
+----------------------------------------------------------------
+local pages = {}
+
+local function createPage(id)
+	pages[id] = new("Frame", {
+		Name = "Page_" .. id,
+		Size = UDim2.new(1, -24, 1, -(PAGE_TOP + 12)),
+		Position = UDim2.fromOffset(12, PAGE_TOP),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = 6,
+	}, menu)
+	return pages[id]
+end
+
+local function rowY(i)
+	return (i - 1) * (ROW_H + ROW_GAP)
+end
+
+local function jumpModeOn()
+	return state.salto or state.salto2
+end
+
+-- P谩gina 1: opciones
+local pageMain = createPage("main")
+
+-- Prioridad: "velocidad de juego" > "solo salto" / "solo salto v2" > "movimiento tela".
+-- Un modo de mayor prioridad suspende a los de menor prioridad (se ven off y
+-- bloqueados). Al apagarlo, los dem谩s vuelven a su estado previo.
+local function jumpModeOn()
+	return state.salto or state.salto2
+end
+
+createToggle(pageMain, "movimiento tela", rowY(1),
+	function() return state.tela and not state.juego and not jumpModeOn() end,
+	function() return state.juego or jumpModeOn() end,
+	function() state.tela = not state.tela end
+)
+
+-- "solo salto" y "solo salto v2" son excluyentes entre s铆
+createToggle(pageMain, "movimiento tela solo salto", rowY(2),
+	function() return state.salto and not state.juego end,
+	function() return state.juego end,
+	function()
+		state.salto = not state.salto
+		if state.salto then state.salto2 = false end
+	end
+)
+
+createToggle(pageMain, "movimiento tela solo salto v2", rowY(3),
+	function() return state.salto2 and not state.juego end,
+	function() return state.juego end,
+	function()
+		state.salto2 = not state.salto2
+		if state.salto2 then state.salto = false end
+	end
+)
+
+createToggle(pageMain, "movimiento tela (velocidad de juego)", rowY(4),
+	function() return state.juego end,
+	nil,
+	function() state.juego = not state.juego end
+)
+
+-- P谩ginas de configuraci贸n de cada opci贸n
+local function buildConfigPage(id, cfg, extraLabel, extraKey)
+	local page = createPage(id)
+	createStepper(page, "velocidad", rowY(1), cfg, "speed", SPEED_MIN, SPEED_MAX, SPEED_STEP)
+	createToggle(page, extraLabel, rowY(2),
+		function() return cfg[extraKey] end,
+		nil,
+		function() cfg[extraKey] = not cfg[extraKey] end
+	)
+	createToggle(page, "frenar al soltar el joystick", rowY(3),
+		function() return cfg.brake end,
+		nil,
+		function() cfg.brake = not cfg.brake end
+	)
+end
+
+buildConfigPage("tela", config.tela, "girar al instante", "rotate")
+buildConfigPage("salto", config.salto, "girar al instante", "rotate")
+buildConfigPage("salto2", config.salto2, "solo al caer (bajando)", "onlyFall")
+
+-- P谩gina "juego": la velocidad la pone el juego (WalkSpeed), solo se muestra
+do
+	local page = createPage("juego")
+	createInfoRow(page, "velocidad del juego (auto)", rowY(1), getGameSpeedText)
+	createToggle(page, "girar al instante", rowY(2),
+		function() return config.juego.rotate end,
+		nil,
+		function() config.juego.rotate = not config.juego.rotate end
+	)
+	createToggle(page, "frenar al soltar el joystick", rowY(3),
+		function() return config.juego.brake end,
+		nil,
+		function() config.juego.brake = not config.juego.brake end
+	)
+end
+
+----------------------------------------------------------------
+-- P脕GINA "FIX": correcciones que valen para todos los modos de movimiento tela
+----------------------------------------------------------------
+do
+	local page = createPage("fix")
+	createToggle(page, "solucionar el wall apoyando", rowY(1),
+		function() return state.fixWall end,
+		nil,
+		function() state.fixWall = not state.fixWall end
+	)
+	createStepper(page, "distancia a la pared", rowY(2), config.fix, "wallDistance", 1, 4, 0.2)
+	createToggle(page, "corregir velocidad de ca铆da", rowY(3),
+		function() return config.fix.fallCorrection end,
+		nil,
+		function() config.fix.fallCorrection = not config.fix.fallCorrection end
+	)
+end
+
+----------------------------------------------------------------
+-- PESTA脩AS
+----------------------------------------------------------------
+local TABS = {
+	{ id = "main", text = "men煤" },
+	{ id = "tela", text = "tela" },
+	{ id = "salto", text = "salto" },
+	{ id = "salto2", text = "salto v2" },
+	{ id = "juego", text = "juego" },
+	{ id = "fix", text = "fix" },
+}
+local TAB_GAP = 4
+local TAB_W = math.floor((MENU_W - 24 - (#TABS - 1) * TAB_GAP) / #TABS)
+
+local tabBar = new("Frame", {
+	Name = "Tabs",
+	Size = UDim2.new(1, -24, 0, 28),
+	Position = UDim2.fromOffset(12, 36),
+	BackgroundTransparency = 1,
+	ZIndex = 6,
+}, menu)
+new("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	Padding = UDim.new(0, TAB_GAP),
+}, tabBar)
+
+local tabButtons = {}
+
+local function selectTab(id)
+	for _, def in ipairs(TABS) do
+		local selected = def.id == id
+		local btn = tabButtons[def.id]
+		pages[def.id].Visible = selected
+		btn.BackgroundColor3 = selected and Color3.fromRGB(52, 52, 52) or Color3.fromRGB(22, 22, 22)
+		btn.TextColor3 = selected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(140, 140, 140)
+	end
+end
+
+for i, def in ipairs(TABS) do
+	local btn = new("TextButton", {
+		Name = "Tab_" .. def.id,
+		LayoutOrder = i,
+		Size = UDim2.fromOffset(TAB_W, 28),
+		AutoButtonColor = false,
+		Text = def.text,
+		TextScaled = true,
+		Font = Enum.Font.GothamBold,
+		BorderSizePixel = 0,
+		ZIndex = 7,
+	}, tabBar)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, btn)
+	new("UITextSizeConstraint", { MaxTextSize = 12, MinTextSize = 7 }, btn)
+	new("UIPadding", {
+		PaddingLeft = UDim.new(0, 3),
+		PaddingRight = UDim.new(0, 3),
+	}, btn)
+	tabButtons[def.id] = btn
+	track(btn.Activated:Connect(function()
+		selectTab(def.id)
+	end))
+end
+
+selectTab("main")
+
+----------------------------------------------------------------
+-- INTERACCIONES
+----------------------------------------------------------------
+makeDraggable(fab, fab, function()
+	menu.Visible = not menu.Visible
+end)
+makeDraggable(title, menu, nil)
+
+-- Reajustar si cambia el tama帽o de pantalla (rotaci贸n)
+track(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	place(fab, fab.Position.X.Offset, fab.Position.Y.Offset)
+	place(menu, menu.Position.X.Offset, menu.Position.Y.Offset)
+end))
+
+----------------------------------------------------------------
+-- L脫GICA DE MOVIMIENTO "TELA"
+-- 1) Lee el joystick con Humanoid.MoveDirection
+-- 2) Lo separa en eje frontal y lateral respecto a la c谩mara
+--    (LookVector horizontal y su eje derecho) y lo recompone
+-- 3) Escribe la velocidad f铆sica directamente (sin inercia)
+-- 4) Gira al personaje al instante con CFrame.lookAt (RenderStepped),
+--    salvo en el modo "salto v2", donde el giro queda normal
+----------------------------------------------------------------
+local SKIP_STATES = {
+	[Enum.HumanoidStateType.Dead] = true,
+	[Enum.HumanoidStateType.Seated] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.PlatformStanding] = true,
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Physics] = true,
+	[Enum.HumanoidStateType.FallingDown] = true,
+}
+
+local wasMoving = false
+
+-- Devuelve humanoid y ra铆z solo si el personaje puede moverse
+local function getCharacterParts()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 or hum.Sit then return nil end
+	if SKIP_STATES[hum:GetState()] then return nil end
+
+	local root = hum.RootPart or char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+	return hum, root
+end
+
+-- Direcci贸n de movimiento en el mundo, alineada con la c谩mara.
+-- Devuelve nil si el joystick est谩 en reposo.
+local function getCameraAlignedDirection(hum)
+	local moveDir = hum.MoveDirection
+	local input = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if input.Magnitude < 0.01 then
+		return nil
+	end
+
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return input.Magnitude > 1 and input.Unit or input
+	end
+
+	-- Eje frontal: LookVector de la c谩mara aplanado en horizontal
+	local look = cam.CFrame.LookVector
+	local forward = Vector3.new(look.X, 0, look.Z)
+	if forward.Magnitude < 0.05 then
+		-- C谩mara mirando casi recto arriba/abajo: se usa la direcci贸n tal cual
+		return input.Magnitude > 1 and input.Unit or input
+	end
+	forward = forward.Unit
+
+	-- Eje lateral: derecha horizontal de la c谩mara (forward x arriba),
+	-- garantiza un par de ejes ortonormal y sin inversi贸n izquierda/derecha
+	local right = forward:Cross(Vector3.yAxis)
+
+	-- Componentes del joystick sobre cada eje y recomposici贸n
+	local f = input:Dot(forward)   -- adelante (+) / atr谩s (-)
+	local r = input:Dot(right)     -- derecha (+) / izquierda (-)
+	local result = forward * f + right * r
+
+	if result.Magnitude > 1 then
+		result = result.Unit
+	end
+	return result
+end
+
+-- 驴El personaje est谩 en el aire (salto o ca铆da)?
+local function isAirborne(hum)
+	local st = hum:GetState()
+	return st == Enum.HumanoidStateType.Jumping
+		or st == Enum.HumanoidStateType.Freefall
+		or hum.FloorMaterial == Enum.Material.Air
+end
+
+-- Qu茅 modo est谩 aplic谩ndose ahora mismo (nil = caminar normal).
+-- Prioridad: juego > salto / salto v2 > tela
+local function getActiveMode(hum, root)
+	-- "Velocidad de juego": siempre activo, suspende a los dem谩s modos
+	if state.juego then
+		return "juego"
+	end
+
+	if state.salto then
+		return isAirborne(hum) and "salto" or nil
+	end
+
+	if state.salto2 then
+		if not isAirborne(hum) then return nil end
+		-- Opci贸n "solo al caer": 煤nicamente cuando el personaje va bajando
+		if config.salto2.onlyFall and root.AssemblyLinearVelocity.Y >= 0 then
+			return nil
+		end
+		return "salto2"
+	end
+
+	if state.tela then
+		return "tela"
+	end
+
+	return nil
+end
+
+local function anyModeOn()
+	return state.tela or state.salto or state.salto2 or state.juego
+end
+
+----------------------------------------------------------------
+-- FIX: "solucionar el wall apoyando"
+-- Problema: en el aire, empujar contra una pared (con la velocidad forzada hacia
+-- ella) genera fricci贸n y la ca铆da se vuelve lenta.
+-- Soluci贸n: (1) detectar la pared con rayos y quitar del vector la parte que empuja
+-- hacia ella (el personaje se desliza en paralelo, sin presi贸n);
+-- (2) si aun as铆 cae m谩s lento que la gravedad, devolver la ca铆da normal.
+----------------------------------------------------------------
+local WALL_RAY_HEIGHTS = { -1.5, 0, 1.5 }   -- pies, torso, cabeza
+local FALL_LIMIT = 200                      -- no corregir por encima de esta velocidad de ca铆da
+
+local wallParams = RaycastParams.new()
+wallParams.FilterType = Enum.RaycastFilterType.Exclude
+pcall(function() wallParams.RespectCanCollide = true end)
+
+local wallTouchUntil = 0   -- hasta cu谩ndo se considera "apoyado" en una pared
+local prevFallY = nil
+
+-- Devuelve la normal horizontal de una pared justo delante (en la direcci贸n dir), o nil
+local function getWallAhead(char, root, dir)
+	local look = Vector3.new(dir.X, 0, dir.Z)
+	if look.Magnitude < 0.01 then return nil end
+	look = look.Unit * config.fix.wallDistance
+
+	wallParams.FilterDescendantsInstances = { char }
+	local origin = root.Position
+
+	for _, h in ipairs(WALL_RAY_HEIGHTS) do
+		local result = workspace:Raycast(origin + Vector3.new(0, h, 0), look, wallParams)
+		if result and math.abs(result.Normal.Y) < 0.6 then
+			local n = Vector3.new(result.Normal.X, 0, result.Normal.Z)
+			if n.Magnitude > 0.01 then
+				return n.Unit
+			end
+		end
+	end
+	return nil
+end
+
+-- Velocidad f铆sica instant谩nea (Stepped = antes de la f铆sica, Heartbeat = despu茅s)
+local function applyVelocity()
+	if not anyModeOn() then
+		wasMoving = false
+		return
+	end
+
+	local hum, root = getCharacterParts()
+	if not hum then return end
+
+	local mode = getActiveMode(hum, root)
+	if not mode then
+		-- Caminar normal (ej. en el suelo con "solo salto")
+		wasMoving = false
+		return
+	end
+
+	local cfg = config[mode]
+
+	-- Velocidad: la configurada, o la del juego (WalkSpeed) en modo "juego".
+	-- Se lee en cada fotograma, as铆 que si el juego la cambia (ej. 16 -> 25)
+	-- el script la sigue autom谩ticamente.
+	local speed = cfg.speed
+	if mode == "juego" then
+		speed = hum.WalkSpeed
+	end
+	if not speed or speed < 0.5 then
+		-- El juego te dej贸 quieto (WalkSpeed 0): no se interfiere
+		wasMoving = false
+		return
+	end
+
+	local dir = getCameraAlignedDirection(hum)
+	local vel = root.AssemblyLinearVelocity
+
+	if dir then
+		local hx, hz = dir.X * speed, dir.Z * speed
+
+		-- FIX wall: en el aire, quitar la parte del movimiento que empuja contra la pared
+		if state.fixWall and isAirborne(hum) then
+			local n = getWallAhead(hum.Parent, root, dir)
+			if n then
+				local into = hx * n.X + hz * n.Z   -- negativo = empujando hacia la pared
+				if into < 0 then
+					hx = hx - n.X * into
+					hz = hz - n.Z * into
+				end
+				wallTouchUntil = os.clock() + 0.2
+			end
+		end
+
+		-- Se conserva Y para que salto y gravedad sigan funcionando
+		root.AssemblyLinearVelocity = Vector3.new(hx, vel.Y, hz)
+		wasMoving = true
+	elseif wasMoving then
+		-- Joystick soltado: frenada inmediata (si "frenar" est谩 on)
+		if cfg.brake then
+			root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
+		end
+		wasMoving = false
+	end
+end
+
+-- Rotaci贸n visual instant谩nea hacia donde se desplaza el personaje
+local function applyRotation()
+	if not anyModeOn() then return end
+
+	local hum, root = getCharacterParts()
+	if not hum then return end
+
+	local mode = getActiveMode(hum, root)
+	if not mode or not config[mode].rotate then return end
+
+	local dir = getCameraAlignedDirection(hum)
+	if not dir then return end
+
+	local pos = root.Position
+	root.CFrame = CFrame.lookAt(pos, pos + dir.Unit)
+end
+
+track(RunService.Stepped:Connect(applyVelocity))
+track(RunService.Heartbeat:Connect(applyVelocity))
+track(RunService.RenderStepped:Connect(applyRotation))
+
+-- FIX: ca铆da normal mientras se est谩 apoyado en la pared
+local function fixWallFall(dt)
+	if not (state.fixWall and config.fix.fallCorrection) then
+		prevFallY = nil
+		return
+	end
+
+	local hum, root = getCharacterParts()
+	if not hum then
+		prevFallY = nil
+		return
+	end
+
+	local v = root.AssemblyLinearVelocity
+	local vy = v.Y
+
+	if prevFallY and vy < 0 and os.clock() < wallTouchUntil and isAirborne(hum) then
+		local expected = math.max(prevFallY - workspace.Gravity * math.min(dt, 0.05), -FALL_LIMIT)
+		if vy > expected then
+			-- Cae m谩s lento de lo que deber铆a: la pared lo est谩 frenando
+			root.AssemblyLinearVelocity = Vector3.new(v.X, expected, v.Z)
+			vy = expected
+		end
+	end
+
+	prevFallY = vy
+end
+
+track(RunService.Heartbeat:Connect(fixWallFall))
+
+-- Refresco en vivo de la velocidad detectada (solo con el men煤 abierto)
+local liveAccum = 0
+track(RunService.Heartbeat:Connect(function(dt)
+	liveAccum = liveAccum + dt
+	if liveAccum < 0.25 then return end
+	liveAccum = 0
+	if not menu.Visible then return end
+	for _, fn in ipairs(liveUpdaters) do
+		fn()
+	end
+end))
